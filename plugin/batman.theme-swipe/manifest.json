@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "batman.theme-swipe",
+  "name": "Theme Swipe Glow",
+  "version": "0.1.0",
+  "author": "batman",
+  "license": "MIT",
+  "description": "Elastic wallpaper bulge and glow preview while swiping Omarchy themes from the screen edges.",
+  "kinds": ["service"],
+  "entryPoints": {"service": "Swipe.qml"}
+}

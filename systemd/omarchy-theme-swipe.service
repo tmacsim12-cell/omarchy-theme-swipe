@@ -1,0 +1,15 @@
+[Unit]
+Description=Theme swipe from the screen edges (hold Shift+Ctrl and drag from left/right edge)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.config/omarchy/theme-swipe/omarchy-theme-swipe
+Restart=on-failure
+RestartSec=2
+Environment=PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+Environment=XDG_RUNTIME_DIR=%t
+
+[Install]
+WantedBy=graphical-session.target

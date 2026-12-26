@@ -1,0 +1,20 @@
+{
+  "themes": [
+    "everforest",
+    "catppuccin",
+    "tokyo-night",
+    "kanagawa",
+    "nord",
+    "gruvbox",
+    "rose-pine",
+    "ristretto",
+    "ethereal",
+    "miasma"
+  ],
+  "edge_px": 8,
+  "step_px": 100,
+  "acceleration": true,
+  "max_gain": 6,
+  "base_reach_px": 14,
+  "max_reach_px": 190
+}

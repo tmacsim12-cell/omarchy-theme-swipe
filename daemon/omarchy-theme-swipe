@@ -1,0 +1,1108 @@
+#!/usr/bin/env python3
+"""Swipe Omarchy themes by dragging from the left or right screen edge.
+
+Hold Shift+Ctrl, press the left mouse button inside the edge strip and drag
+inward. The left edge walks to previous themes, the right edge to next ones.
+The next theme's colors and wallpaper bulge out of the edge elastically while
+you pull (drawn by the batman.theme-swipe shell plugin); the theme itself is
+applied on release, and letting go of Shift or Ctrl before the button cancels.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+import os
+import re
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.environ.get("THEME_SWIPE_CONFIG") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")),
+    "omarchy",
+    "theme-swipe.json",
+)
+THEME_NAME_PATH = os.path.join(HOME, ".local", "state", "omarchy", "current", "theme.name")
+CURRENT_BACKGROUND_PATH = os.path.join(HOME, ".local", "state", "omarchy", "current", "background")
+REMEMBERED_BACKGROUNDS = os.path.join(HOME, ".local", "state", "omarchy", "theme-backgrounds")
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "omarchy-theme-swipe")
+STATE_PATH = os.path.join(RUNTIME_DIR, "state.json")
+THEMES_PATH = os.path.join(RUNTIME_DIR, "themes.json")
+
+DEFAULT_THEMES = [
+    "everforest",
+    "catppuccin",
+    "tokyo-night",
+    "kanagawa",
+    "nord",
+    "gruvbox",
+    "rose-pine",
+    "ristretto",
+    "ethereal",
+    "miasma",
+]
+
+IMAGE_EXTENSIONS = (".webp", ".png", ".jpg", ".jpeg", ".avif", ".bmp")
+COLOR_KEYS = (
+    "mode",
+    "accent",
+    "selection",
+    "muted",
+    "background",
+    "dark_background",
+    "darker_background",
+    "lighter_background",
+    "foreground",
+    "dark_foreground",
+    "light_foreground",
+    "bright_foreground",
+    "red",
+    "yellow",
+    "orange",
+    "green",
+    "cyan",
+    "blue",
+    "magenta",
+    "bright_red",
+    "bright_yellow",
+    "bright_green",
+    "bright_cyan",
+    "bright_blue",
+    "bright_magenta",
+)
+
+
+def make_logger():
+    def log(message: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        print(f"[theme-swipe] {stamp} {message}", file=sys.stderr, flush=True)
+
+    return log
+
+
+def default_config() -> dict:
+    return {
+        "themes": list(DEFAULT_THEMES),
+        "edge_px": 8,
+        "step_px": 100.0,
+        "acceleration": True,
+        "max_gain": 6.0,
+        "accel_start_px_s": 600.0,
+        "accel_per_gain_px_s": 500.0,
+        "base_reach_px": 14.0,
+        "max_reach_px": 190.0,
+    }
+
+
+def _num(raw: dict, key: str, fallback, minimum: float, integer: bool = False):
+    if key not in raw:
+        return fallback
+    value = raw[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    value = int(value) if integer else float(value)
+    if value < minimum:
+        return fallback
+    return value
+
+
+def load_config(path: str, previous: dict | None, log) -> dict:
+    cfg = dict(previous) if previous else default_config()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return cfg
+    except (OSError, ValueError) as error:
+        log(f"config {path}: {error}; keeping previous settings")
+        return cfg
+    if not isinstance(raw, dict):
+        log(f"config {path}: expected a JSON object; keeping previous settings")
+        return cfg
+
+    themes = raw.get("themes")
+    if isinstance(themes, list):
+        clean = []
+        for entry in themes:
+            if isinstance(entry, str) and entry.strip() and entry.strip() not in clean:
+                clean.append(entry.strip())
+        if clean:
+            cfg["themes"] = clean
+        else:
+            log("config: 'themes' is empty; keeping previous list")
+    elif themes is not None:
+        log("config: 'themes' must be a list; keeping previous list")
+
+    cfg["edge_px"] = _num(raw, "edge_px", cfg["edge_px"], 1, integer=True)
+    cfg["step_px"] = _num(raw, "step_px", cfg["step_px"], 1)
+    cfg["max_gain"] = max(1.0, _num(raw, "max_gain", cfg["max_gain"], 1))
+    cfg["accel_start_px_s"] = _num(raw, "accel_start_px_s", cfg["accel_start_px_s"], 0)
+    cfg["accel_per_gain_px_s"] = _num(raw, "accel_per_gain_px_s", cfg["accel_per_gain_px_s"], 1)
+    cfg["base_reach_px"] = _num(raw, "base_reach_px", cfg["base_reach_px"], 0)
+    cfg["max_reach_px"] = _num(raw, "max_reach_px", cfg["max_reach_px"], 10)
+    if isinstance(raw.get("acceleration"), bool):
+        cfg["acceleration"] = raw["acceleration"]
+    return cfg
+
+
+def slug_to_display(slug: str) -> str:
+    """Same rule as omarchy-theme-list: 'tokyo-night' -> 'Tokyo Night'."""
+    text = re.sub(r"(^|-)([a-z])", lambda m: m.group(1) + m.group(2).upper(), slug)
+    return text.replace("-", " ")
+
+
+def display_to_slug(name: str) -> str:
+    return name.strip().lower().replace(" ", "-")
+
+
+_theme_dirs = None
+
+
+def _theme_dirs_list():
+    global _theme_dirs
+    if _theme_dirs is None:
+        dirs = []
+        omarchy_path = os.environ.get("OMARCHY_PATH")
+        if omarchy_path:
+            dirs.append(os.path.join(omarchy_path, "themes"))
+        dirs.extend(
+            [
+                os.path.join(HOME, ".config", "omarchy", "themes"),
+                "/usr/share/omarchy/themes",
+            ]
+        )
+        _theme_dirs = dirs
+    return _theme_dirs
+
+
+def installed_theme_slugs():
+    slugs = set()
+    for folder in _theme_dirs_list():
+        try:
+            for entry in os.listdir(folder):
+                if os.path.isdir(os.path.join(folder, entry)):
+                    slugs.add(entry)
+        except OSError:
+            pass
+    return slugs
+
+
+def current_theme_slug() -> str | None:
+    try:
+        with open(THEME_NAME_PATH, "r", encoding="utf-8") as handle:
+            name = handle.read().strip()
+    except OSError:
+        return None
+    if not name:
+        return None
+    wanted = name.lower()
+    for slug in installed_theme_slugs():
+        if slug_to_display(slug).lower() == wanted:
+            return slug
+    return display_to_slug(name)
+
+
+def write_json_atomic(path: str, payload) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.{os.getpid()}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------- theme assets
+
+
+def _theme_folders(slug: str) -> list[str]:
+    return [
+        os.path.join(HOME, ".config", "omarchy", "themes", slug),
+        os.path.join(HOME, ".config", "omarchy", "themes", display_to_slug(slug)),
+        f"/usr/share/omarchy/themes/{slug}",
+        f"/usr/share/omarchy/themes/{display_to_slug(slug)}",
+    ]
+
+
+def _read_theme_colors(slug: str) -> dict:
+    colors: dict[str, str] = {}
+    for folder in _theme_folders(slug):
+        path = os.path.join(folder, "colors.toml")
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+                    if key in COLOR_KEYS and re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                        colors[key] = value.lower()
+        except OSError:
+            continue
+        if colors:
+            break
+    return colors
+
+
+def _is_image(path: str) -> bool:
+    return bool(path) and os.path.isfile(path) and path.lower().endswith(IMAGE_EXTENSIONS)
+
+
+def _find_background(slug: str, is_current: bool) -> str | None:
+    if is_current:
+        try:
+            target = os.path.realpath(CURRENT_BACKGROUND_PATH)
+            if _is_image(target):
+                return target
+        except OSError:
+            pass
+
+    remembered_path = os.path.join(REMEMBERED_BACKGROUNDS, slug)
+    try:
+        with open(remembered_path, "r", encoding="utf-8") as handle:
+            remembered = handle.read().strip().splitlines()
+        if remembered:
+            value = remembered[-1].strip()
+            # Remembered paths are written through the rolling
+            # ~/.local/state/omarchy/current/theme symlink, so only the file
+            # name is meaningful for the remembered theme; resolve it inside
+            # that theme's own folders instead of following the stale path.
+            name = os.path.basename(value)
+            candidates = []
+            if name:
+                for folder in _theme_folders(slug):
+                    candidates.append(os.path.join(folder, "backgrounds", name))
+                candidates.extend(
+                    [
+                        os.path.join(HOME, ".config", "omarchy", "backgrounds", slug, name),
+                        os.path.join(
+                            HOME, ".config", "omarchy", "backgrounds", display_to_slug(slug), name
+                        ),
+                    ]
+                )
+            current_state = os.path.join(HOME, ".local", "state", "omarchy", "current")
+            if not value.startswith(current_state):
+                candidates.append(value)
+            for candidate in candidates:
+                if _is_image(candidate):
+                    return os.path.realpath(candidate)
+    except OSError:
+        pass
+
+    folders = [
+        os.path.join(HOME, ".config", "omarchy", "backgrounds", slug),
+        os.path.join(HOME, ".config", "omarchy", "backgrounds", display_to_slug(slug)),
+    ]
+    for folder in _theme_folders(slug):
+        folders.append(os.path.join(folder, "backgrounds"))
+    for folder in folders:
+        try:
+            names = sorted(
+                name
+                for name in os.listdir(folder)
+                if _is_image(os.path.join(folder, name))
+            )
+        except OSError:
+            continue
+        if names:
+            preferred = [name for name in names if not name.lower().startswith("omarchy")]
+            return os.path.realpath(os.path.join(folder, (preferred or names)[0]))
+    return None
+
+
+def theme_metadata(slug: str, current_slug: str | None) -> dict:
+    normalized = display_to_slug(str(slug))
+    normalized = normalized if normalized else str(slug)
+    metadata = {
+        "name": slug_to_display(normalized),
+        "colors": _read_theme_colors(normalized),
+        "image": _find_background(normalized, normalized == current_slug),
+    }
+    return metadata
+
+
+def write_themes_metadata(config: dict, log=None) -> None:
+    current = current_theme_slug()
+    slugs = []
+    for slug in list(config["themes"]) + ([current] if current else []):
+        normalized = display_to_slug(str(slug))
+        if normalized and normalized not in slugs:
+            slugs.append(normalized)
+    themes = {}
+    for slug in slugs:
+        try:
+            themes[slug] = theme_metadata(slug, current)
+        except Exception as error:  # metadata must never break a gesture
+            if log:
+                log(f"metadata for {slug} failed: {error}")
+            themes[slug] = {"name": slug_to_display(slug), "colors": {}, "image": None}
+    write_json_atomic(THEMES_PATH, {"v": 1, "themes": themes, "ts": time.time()})
+
+
+def write_idle_state() -> None:
+    write_json_atomic(
+        STATE_PATH,
+        {"v": 1, "active": False, "phase": "idle", "ts": time.time()},
+    )
+
+
+# ------------------------------------------------------------------- switcher
+
+
+class ThemeSwitcher(threading.Thread):
+    """Applies theme changes one at a time, always converging on the newest request."""
+
+    def __init__(self, dry_run: bool = False, log=print):
+        super().__init__(name="theme-switcher", daemon=True)
+        self.cond = threading.Condition()
+        self.pending: str | None = None
+        self._stop = False
+        self.dry_run = dry_run
+        self.log = log
+        self.omarchy = shutil.which("omarchy") or "/usr/share/omarchy/bin/omarchy"
+
+    def request(self, slug: str | None) -> None:
+        if not slug:
+            return
+        with self.cond:
+            self.pending = slug
+            self.cond.notify()
+
+    def stop(self) -> None:
+        with self.cond:
+            self._stop = True
+            self.cond.notify_all()
+
+    def run(self) -> None:
+        while True:
+            with self.cond:
+                while self.pending is None and not self._stop:
+                    self.cond.wait()
+                if self._stop and self.pending is None:
+                    return
+                slug, self.pending = self.pending, None
+            if self.dry_run:
+                self.log(f"dry-run: omarchy theme set {slug}")
+                time.sleep(0.15)
+                continue
+            if slug == current_theme_slug():
+                self.log(f"theme {slug} already active; skipped")
+                continue
+            started = time.monotonic()
+            try:
+                subprocess.run(
+                    [self.omarchy, "theme", "set", slug],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                    check=False,
+                )
+                self.log(f"theme set {slug} in {1000 * (time.monotonic() - started):.0f} ms")
+            except (OSError, subprocess.SubprocessError) as error:
+                self.log(f"theme set {slug} failed: {error}")
+
+
+# ------------------------------------------------------------ gesture tracking
+
+
+class ThemeSwiping:
+    """Turns edge drags into a pull state for the overlay and a commit on release."""
+
+    def __init__(self, config, switcher, cursor, monitors, current, log=print, publish=None):
+        self.config = config
+        self.switcher = switcher
+        self.cursor = cursor
+        self.monitors = monitors
+        self.current = current
+        self.log = log
+        self.publish = publish
+        self.active: dict | None = None
+        self.original: str | None = None
+        self.target: str | None = None
+
+    def reload(self, config) -> None:
+        self.config = config
+
+    def reach_for(self, acc: float) -> float:
+        cfg = self.config
+        maximum = float(cfg.get("max_reach_px", 190.0))
+        base = float(cfg.get("base_reach_px", 14.0))
+        return base + maximum * (1.0 - math.exp(-max(0.0, acc) / maximum))
+
+    def _payload(self, active: bool, gesture: dict | None, phase: str) -> dict:
+        now = time.time()
+        if gesture is None:
+            return {"v": 1, "active": active, "phase": phase, "ts": now}
+        if active:
+            theme = self.target or self.original
+            # Before the first step, show the palette/wallpaper of the theme
+            # that would be selected first, so the tongue already previews it.
+            preview = self._theme_for_steps(gesture, max(1, gesture["steps"]))
+        elif phase == "release":
+            theme = preview = self._released_target(gesture) or self.original
+        else:
+            theme = preview = self.original
+        return {
+            "v": 1,
+            "active": bool(active),
+            "phase": phase,
+            "side": gesture["side"],
+            "monitor": gesture["monitor"],
+            "theme": display_to_slug(str(theme)) if theme else theme,
+            "preview": display_to_slug(str(preview)) if preview else preview,
+            "steps": gesture["steps"],
+            "acc": round(gesture["acc"], 2),
+            "reach": round(self.reach_for(gesture["acc"]) if active else 0.0, 2),
+            "y": round(gesture["cursor_y"], 4),
+            "ts": now,
+        }
+
+    def _emit(self, active: bool, gesture: dict | None, phase: str) -> None:
+        if self.publish is not None:
+            self.publish(self._payload(active, gesture, phase))
+
+    def _released_target(self, gesture: dict) -> str | None:
+        return self._target_for(gesture)
+
+    def start(self, x: float, y: float, now: float) -> bool:
+        if self.active is not None:
+            return False
+        cfg = self.config
+        themes = cfg["themes"]
+        if not themes:
+            return False
+        monitor = None
+        for mon in self.monitors() or []:
+            mx = mon.get("x", 0)
+            my = mon.get("y", 0)
+            raw_w = mon.get("width", 0)
+            raw_h = mon.get("height", 0)
+            try:
+                scale = float(mon.get("scale", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                scale = 1.0
+            if scale <= 0:
+                scale = 1.0
+            if mon.get("transform", 0) in (1, 3):
+                raw_w, raw_h = raw_h, raw_w
+            mw = max(1, int(round(raw_w / scale)))
+            mh = max(1, int(round(raw_h / scale)))
+            if mx <= x < mx + mw and my <= y < my + mh:
+                monitor = (mx, my, mw, mh, str(mon.get("name", "")))
+                break
+        if monitor is None:
+            return False
+        mx, my, mw, mh, monitor_name = monitor
+        edge = cfg["edge_px"]
+        left_d = x - mx
+        right_d = (mx + mw - 1) - x
+        if left_d < edge and left_d <= right_d:
+            side, direction = "left", -1
+        elif right_d < edge:
+            side, direction = "right", 1
+        else:
+            return False
+
+        original = self.current() or ""
+        base = -1
+        if original:
+            wanted = original.lower()
+            for index, slug in enumerate(themes):
+                entry = str(slug).strip().lower()
+                if entry == wanted or display_to_slug(entry) == wanted:
+                    base = index
+                    break
+        self.original = original
+        self.target = original
+        cursor_y = min(1.0, max(0.0, (y - my) / max(1, mh)))
+        self.active = {
+            "side": side,
+            "direction": direction,
+            "base": base,
+            "monitor": monitor_name,
+            "monitor_y": my,
+            "monitor_h": max(1, mh),
+            "cursor_y": cursor_y,
+            "last_x": float(x),
+            "last_t": now,
+            "acc": 0.0,
+            "steps": 0,
+            "samples": [(now, float(x))],
+            "last_pub_t": 0.0,
+        }
+        self.log(
+            f"gesture start side={side} at x={x:g} y={y:g} original={original or '?'} list={len(themes)}"
+        )
+        self._emit(True, self.active, "pull")
+        return True
+
+    def _theme_for_steps(self, gesture: dict, steps: int) -> str | None:
+        if steps <= 0:
+            return self.original
+        themes = self.config["themes"]
+        count = len(themes)
+        if gesture["direction"] > 0:
+            base = gesture["base"] if gesture["base"] >= 0 else -1
+            return themes[(base + steps) % count]
+        base = gesture["base"] if gesture["base"] >= 0 else 0
+        return themes[(base - steps) % count]
+
+    def _target_for(self, gesture: dict) -> str | None:
+        return self._theme_for_steps(gesture, gesture["steps"])
+
+    def poll(self, now: float) -> None:
+        gesture = self.active
+        if gesture is None:
+            return
+        position = self.cursor()
+        if not position:
+            return
+        x = float(position[0])
+        y_raw = float(position[1]) if len(position) > 1 else None
+        if now <= gesture["last_t"]:
+            return
+        # A short rolling window of cursor samples smooths 60 Hz polling jitter
+        # and makes the speed measurement ignore pauses between movements.
+        samples = gesture["samples"]
+        samples.append((now, x))
+        cutoff = now - 0.09
+        while len(samples) > 2 and samples[0][0] < cutoff:
+            samples.pop(0)
+
+        dx = x - gesture["last_x"]
+        gesture["last_x"] = x
+        gesture["last_t"] = now
+        if y_raw is not None:
+            gesture["cursor_y"] = min(
+                1.0, max(0.0, (y_raw - gesture["monitor_y"]) / gesture["monitor_h"])
+            )
+
+        cfg = self.config
+        inward = dx if gesture["side"] == "left" else -dx
+        if inward > 0:
+            gain = 1.0
+            if cfg["acceleration"]:
+                oldest_t, oldest_x = samples[0]
+                window = now - oldest_t
+                travel = (x - oldest_x) if gesture["side"] == "left" else (oldest_x - x)
+                speed = travel / window if window >= 0.02 and travel > 0 else 0.0
+                gain = 1.0 + max(0.0, speed - cfg["accel_start_px_s"]) / cfg["accel_per_gain_px_s"]
+                gain = min(gain, cfg["max_gain"])
+            gesture["acc"] = min(gesture["acc"] + inward * gain, 1e6)
+        elif inward < 0:
+            gesture["acc"] = max(0.0, gesture["acc"] + inward)
+        else:
+            if now - gesture["last_pub_t"] < 0.12:
+                return
+
+        steps = int((gesture["acc"] + 1e-6) // cfg["step_px"])
+        changed = False
+        if steps != gesture["steps"]:
+            gesture["steps"] = steps
+            target = self._target_for(gesture)
+            if target != self.target:
+                self.target = target
+                changed = True
+                self.log(
+                    f"candidate step={steps} theme={target} reach={self.reach_for(gesture['acc']):.0f}px"
+                )
+        if changed or now - gesture["last_pub_t"] >= 0.12 or now - gesture["last_pub_t"] >= 1 / 90:
+            gesture["last_pub_t"] = now
+            self._emit(True, gesture, "pull")
+
+    def finish(self, commit: bool, why: str = "") -> None:
+        gesture = self.active
+        if gesture is None:
+            return
+        self.active = None
+        target = self._target_for(gesture)
+        if commit:
+            self.target = target or self.original
+            action = "commit"
+            if target and target != self.original:
+                self.switcher.request(target)
+        else:
+            self.target = self.original
+            action = "cancel"
+        self.log(f"gesture {action} ({why}) step={gesture['steps']} theme={self.target}")
+        self._emit(False, gesture, "release" if commit else "cancel")
+
+
+# -------------------------------------------------------------- Hyprland / input
+
+
+class Hyprland:
+    """Minimal Hyprland IPC client for cursor position and monitor layout."""
+
+    def __init__(self):
+        self.socket_path: str | None = None
+        self.monitors_cache: list[dict] = []
+        self.monitors_at = 0.0
+
+    def _find_socket(self) -> str | None:
+        runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        candidates = []
+        if signature:
+            candidates.append(os.path.join(runtime, "hypr", signature, ".socket.sock"))
+        candidates.extend(
+            sorted(glob.glob(os.path.join(runtime, "hypr", "*", ".socket.sock")), reverse=True)
+        )
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return None
+
+    def _request(self, command: str, timeout: float = 0.5) -> str:
+        path = self.socket_path
+        if not path or not os.path.exists(path):
+            path = self._find_socket()
+            self.socket_path = path
+        if not path:
+            raise OSError("Hyprland IPC socket not found")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(path)
+            sock.sendall(command.encode())
+            sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks).decode(errors="replace")
+        finally:
+            sock.close()
+
+    def cursor(self):
+        try:
+            text = self._request("cursorpos").strip()
+            xs, ys = text.split(",")
+            return (float(xs), float(ys))
+        except (OSError, ValueError):
+            return None
+
+    def monitors(self) -> list[dict]:
+        now = time.monotonic()
+        if self.monitors_cache and now - self.monitors_at < 1.0:
+            return self.monitors_cache
+        try:
+            data = json.loads(self._request("j/monitors"))
+            if isinstance(data, list):
+                self.monitors_cache = [
+                    {
+                        "name": m.get("name", ""),
+                        "x": m.get("x", 0),
+                        "y": m.get("y", 0),
+                        "width": m.get("width", 0),
+                        "height": m.get("height", 0),
+                        "scale": m.get("scale", 1.0),
+                        "transform": m.get("transform", 0),
+                    }
+                    for m in data
+                    if isinstance(m, dict) and m.get("width") and m.get("height")
+                ]
+                self.monitors_at = now
+        except (OSError, ValueError):
+            pass
+        return self.monitors_cache
+
+
+class InputDaemon:
+    """Reads evdev events and drives a ThemeSwiping engine."""
+
+    def __init__(self, engine: ThemeSwiping, log, on_start=None):
+        import evdev
+        from evdev import ecodes
+
+        self.evdev = evdev
+        self.ecodes = ecodes
+        self.engine = engine
+        self.log = log
+        self.on_start = on_start
+        self.selector = selectors.DefaultSelector()
+        self.devices: dict[str, dict] = {}
+        self.stop = False
+        self.gesture_path: str | None = None
+        self.shift_keys = {ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT}
+        self.ctrl_keys = {ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL}
+        self.mod_keys = self.shift_keys | self.ctrl_keys
+        self.btn_left = ecodes.BTN_LEFT
+
+    def scan(self) -> None:
+        try:
+            paths = set(self.evdev.list_devices())
+        except OSError:
+            return
+        for path in list(self.devices):
+            if path not in paths or not os.path.exists(path):
+                self._remove(path)
+        for path in sorted(paths - set(self.devices)):
+            self._add(path)
+
+    def _add(self, path: str) -> None:
+        ecodes = self.ecodes
+        try:
+            device = self.evdev.InputDevice(path)
+        except OSError:
+            return
+        try:
+            caps = device.capabilities(absinfo=False)
+            keys = set(caps.get(ecodes.EV_KEY, []))
+        except OSError:
+            device.close()
+            return
+        if not (self.btn_left in keys or (keys & self.mod_keys)):
+            device.close()
+            return
+        try:
+            self.selector.register(device.fd, selectors.EVENT_READ, path)
+        except (OSError, ValueError):
+            device.close()
+            return
+        self.devices[path] = {"dev": device, "pressed": set()}
+
+    def _remove(self, path: str) -> None:
+        entry = self.devices.pop(path, None)
+        if entry is None:
+            return
+        try:
+            self.selector.unregister(entry["dev"].fd)
+        except (KeyError, ValueError, OSError):
+            pass
+        try:
+            entry["dev"].close()
+        except OSError:
+            pass
+        if self.gesture_path == path:
+            self.engine.finish(commit=False, why="device removed")
+            self.gesture_path = None
+        elif self.engine.active is not None and not self._mods_held():
+            self.engine.finish(commit=False, why="modifiers released")
+            self.gesture_path = None
+
+    def _mods_held(self) -> bool:
+        shift = ctrl = False
+        for entry in self.devices.values():
+            pressed = entry["pressed"]
+            if pressed & self.shift_keys:
+                shift = True
+            if pressed & self.ctrl_keys:
+                ctrl = True
+        return shift and ctrl
+
+    def handle(self, path: str, event) -> None:
+        ecodes = self.ecodes
+        if event.type != ecodes.EV_KEY:
+            return
+        entry = self.devices.get(path)
+        if entry is None:
+            return
+        code, value = event.code, event.value
+        if code in self.mod_keys:
+            if value:
+                entry["pressed"].add(code)
+            else:
+                entry["pressed"].discard(code)
+            if self.engine.active is not None and not self._mods_held():
+                self.engine.finish(commit=False, why="modifiers released")
+                self.gesture_path = None
+        elif code == self.btn_left:
+            if value == 1:
+                if self.engine.active is None and self._mods_held():
+                    if self.on_start:
+                        self.on_start()
+                    position = self.engine.cursor()
+                    if position and self.engine.start(position[0], position[1], time.monotonic()):
+                        self.gesture_path = path
+            elif value == 0:
+                if self.engine.active is not None and self.gesture_path == path:
+                    self.engine.poll(time.monotonic())
+                    self.engine.finish(commit=True, why="button released")
+                    self.gesture_path = None
+
+    def run(self) -> None:
+        def request_stop(*_args):
+            self.stop = True
+
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
+        self.scan()
+        next_scan = time.monotonic() + 0.5
+        while not self.stop:
+            timeout = 1.0 / 60.0 if self.engine.active is not None else 0.2
+            try:
+                ready = self.selector.select(timeout)
+            except InterruptedError:
+                continue
+            for key, _mask in ready:
+                path = key.data
+                entry = self.devices.get(path)
+                if entry is None:
+                    continue
+                try:
+                    for event in entry["dev"].read():
+                        self.handle(path, event)
+                except (BlockingIOError, OSError):
+                    pass
+            now = time.monotonic()
+            if self.engine.active is not None:
+                self.engine.poll(now)
+            if now >= next_scan:
+                if self.engine.active is None:
+                    self.scan()
+                next_scan = now + 0.5
+        if self.engine.active is not None:
+            self.engine.finish(commit=False, why="daemon stopping")
+        for entry in self.devices.values():
+            try:
+                entry["dev"].close()
+            except OSError:
+                pass
+
+
+class FakeSwitcher:
+    def __init__(self):
+        self.requests: list[str] = []
+
+    def request(self, slug: str) -> None:
+        self.requests.append(slug)
+
+
+def selftest(log) -> int:
+    monitor = lambda: [{"name": "T", "x": 0, "y": 0, "width": 1920, "height": 1080}]
+    quiet = lambda message: None
+
+    # Deterministic, no acceleration: pull only previews, commit applies on release.
+    themes = ["a", "b", "c", "d", "e"]
+    cursor = [3.0, 500.0]
+    original = ["b"]
+    switcher = FakeSwitcher()
+    states = []
+    cfg = default_config()
+    cfg.update({"themes": themes, "step_px": 100.0, "acceleration": False})
+    engine = ThemeSwiping(
+        cfg, switcher, lambda: tuple(cursor), monitor, lambda: original[0], quiet,
+        publish=states.append,
+    )
+    now = 10.0
+    assert engine.start(500.0, 500.0, now) is False, "middle of the screen must not start"
+    assert engine.start(1900.0, 500.0, now) is False, "edge zone ends after 8 px"
+
+    def move(x, y=500.0, dt=0.05):
+        nonlocal now
+        now += dt
+        cursor[0], cursor[1] = float(x), float(y)
+        engine.poll(now)
+
+    # Left edge walks to previous themes, wraps, scrubs back and never applies early.
+    assert engine.start(3.0, 500.0, now) is True
+    assert states[-1]["active"] is True and states[-1]["reach"] == cfg["base_reach_px"]
+    assert abs(states[-1]["y"] - 500 / 1080) < 0.001 and states[-1]["side"] == "left"
+    assert states[-1]["preview"] == "a", states[-1]
+    move(103.0)
+    assert engine.target == "a" and states[-1]["preview"] == "a", (engine.target, states[-1])
+    assert switcher.requests == [], "preview must not switch the theme"
+    assert states[-1]["reach"] > cfg["base_reach_px"], states[-1]
+    move(203.0)
+    assert engine.target == "e", engine.target
+    move(153.0)
+    assert engine.target == "a", engine.target
+    move(103.0)
+    move(53.0)
+    assert engine.target == "b", engine.target
+    move(700.0, 900.0)  # far from the edge horizontally would scrub back; test y instead
+    move(203.0, 900.0)
+    assert engine.target == "e" and abs(states[-1]["y"] - 900 / 1080) < 0.001
+    engine.finish(commit=True, why="test")
+    assert switcher.requests == ["e"], switcher.requests
+    assert states[-1]["active"] is False and states[-1]["phase"] == "release"
+    assert states[-1]["reach"] == 0.0 and states[-1]["theme"] == "e"
+
+    # Right edge walks to next themes; cancel never switches.
+    switcher.requests.clear()
+    cursor[:] = [1918.0, 500.0]
+    now += 0.1
+    assert engine.start(1918.0, 500.0, now) is True
+    move(1818.0)
+    assert engine.target == "c", engine.target
+    move(1718.0)
+    assert engine.target == "d", engine.target
+    engine.finish(commit=False, why="test")
+    assert switcher.requests == [], switcher.requests
+    assert states[-1]["active"] is False and states[-1]["phase"] == "cancel"
+    assert states[-1]["theme"] == "b"
+
+    # Current theme not in the playlist: next -> first, previous -> last.
+    original[0] = "zz"
+    cursor[:] = [2.0, 500.0]
+    now += 0.1
+    assert engine.start(2.0, 500.0, now) is True
+    move(102.0)
+    assert engine.target == "e", engine.target
+    engine.finish(commit=True, why="test")
+    assert switcher.requests == ["e"], switcher.requests
+    engine.switcher = switcher = FakeSwitcher()
+    cursor[:] = [1918.0, 500.0]
+    now += 0.1
+    assert engine.start(1918.0, 500.0, now) is True
+    move(1818.0)
+    assert engine.target == "a", engine.target
+    engine.finish(commit=True, why="test")
+    assert switcher.requests == ["a"], switcher.requests
+
+    # Releasing without moving commits nothing.
+    engine.switcher = switcher = FakeSwitcher()
+    cursor[:] = [3.0, 500.0]
+    now += 0.1
+    assert engine.start(3.0, 500.0, now) is True
+    engine.finish(commit=True, why="test")
+    assert switcher.requests == [], switcher.requests
+
+    # Acceleration: a slow drag is 1:1, a fast flick skips several themes.
+    playlist = [f"t{i:02d}" for i in range(100)]
+
+    def drag(speed, distance, acceleration=True, original_slug="t50"):
+        test_cfg = default_config()
+        test_cfg.update({"themes": playlist, "step_px": 100.0, "acceleration": acceleration})
+        pos = [1918.0, 500.0]
+        reqs = FakeSwitcher()
+        clock = [100.0]
+        eng = ThemeSwiping(
+            test_cfg, reqs, lambda: tuple(pos), monitor, lambda: original_slug, quiet
+        )
+        assert eng.start(pos[0], pos[1], clock[0]) is True
+        dt = 1.0 / 60.0
+        remaining = float(distance)
+        while remaining > 1e-9:
+            step = min(speed * dt, remaining)
+            remaining -= step
+            pos[0] -= step
+            clock[0] += dt
+            eng.poll(clock[0])
+        steps = eng.active["steps"]
+        target = eng.target
+        eng.finish(commit=True, why="test")
+        return steps, target, reqs.requests
+
+    slow_steps, slow_target, slow_reqs = drag(500.0, 400.0)
+    fast_steps, fast_target, fast_reqs = drag(2500.0, 400.0)
+    plain_steps, _, _ = drag(2500.0, 400.0, acceleration=False)
+    assert slow_steps == 4 and slow_target == playlist[54], (slow_steps, slow_target)
+    assert plain_steps == 4, plain_steps
+    assert fast_steps >= 10, fast_steps
+    assert fast_target == playlist[(50 + fast_steps) % 100], (fast_target, fast_steps)
+    assert slow_reqs == [playlist[54]] and fast_reqs == [fast_target]
+    assert fast_steps > slow_steps
+
+    # Reach grows with resistance and saturates below base + max.
+    cfg_r = default_config()
+    eng_r = ThemeSwiping(cfg_r, FakeSwitcher(), lambda: (0, 0), monitor, lambda: "x", quiet)
+    r0, r1, r2 = eng_r.reach_for(0), eng_r.reach_for(100), eng_r.reach_for(2000)
+    assert r0 == cfg_r["base_reach_px"] and r0 < r1 < r2 <= r0 + cfg_r["max_reach_px"] + 1e-6
+
+    # Slug <-> display helpers agree with omarchy-theme-list.
+    assert slug_to_display("tokyo-night") == "Tokyo Night"
+    assert slug_to_display("retro-82") == "Retro 82"
+    assert display_to_slug("Catppuccin Latte") == "catppuccin-latte"
+
+    # Scaled monitor: physical 1920x1080 at scale 1.25 is 1536x864 in cursor space.
+    scaled = lambda: [
+        {"name": "S", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.25, "transform": 0}
+    ]
+    cur2 = [1530.0, 500.0]
+    sw2 = FakeSwitcher()
+    cfg2 = default_config()
+    cfg2.update({"themes": themes, "step_px": 100.0, "acceleration": False})
+    eng2 = ThemeSwiping(cfg2, sw2, lambda: tuple(cur2), scaled, lambda: "b", quiet)
+    clock = 200.0
+    cur2[0] = 1500.0
+    assert eng2.start(1500.0, 500.0, clock) is False, "right edge must use logical width"
+    cur2[0] = 1530.0
+    assert eng2.start(1530.0, 500.0, clock) is True
+    assert eng2.active["side"] == "right" and eng2.active["direction"] == 1
+    eng2.finish(commit=False, why="test")
+
+    log("selftest ok")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Swipe Omarchy themes from the screen edges.")
+    parser.add_argument("-c", "--config", default=CONFIG_PATH, help="path to theme-swipe.json")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="log theme changes instead of applying them",
+    )
+    parser.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    log = make_logger()
+
+    if args.selftest:
+        return selftest(log)
+
+    try:
+        import evdev  # noqa: F401
+    except ImportError:
+        log("python-evdev is required to read the keyboard and mouse")
+        return 1
+
+    config = load_config(args.config, None, log)
+    switcher = ThemeSwitcher(dry_run=args.dry_run, log=log)
+    hyprland = Hyprland()
+    engine = ThemeSwiping(
+        config=config,
+        switcher=switcher,
+        cursor=hyprland.cursor,
+        monitors=hyprland.monitors,
+        current=current_theme_slug,
+        log=log,
+        publish=lambda payload: write_json_atomic(STATE_PATH, payload),
+    )
+
+    def reload_config():
+        engine.reload(load_config(args.config, engine.config, log))
+        write_themes_metadata(engine.config, log)
+
+    daemon = InputDaemon(engine, log, on_start=reload_config)
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    write_idle_state()
+    write_themes_metadata(config, log)
+    switcher.start()
+    log(
+        "started: "
+        f"{len(config['themes'])} themes, edge={config['edge_px']}px, "
+        f"step={config['step_px']:g}px, acceleration={'on' if config['acceleration'] else 'off'}"
+        + (" (dry run)" if args.dry_run else "")
+    )
+    try:
+        daemon.run()
+    finally:
+        if engine.active is not None:
+            engine.finish(commit=False, why="shutdown")
+        write_idle_state()
+        switcher.stop()
+        switcher.join(timeout=5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
